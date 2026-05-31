@@ -17,6 +17,9 @@ from cpython cimport PyBuffer_Release
 
 np.import_array()
 
+import threading as _threading
+_tls = _threading.local()
+
 
 cdef extern from "turbojpeg.h" nogil:
     ctypedef void* tjhandle
@@ -46,6 +49,10 @@ cdef extern from "turbojpeg.h" nogil:
     cdef tjhandle tjInitCompress()
 
     cdef void tjFree (unsigned char * buffer)
+
+    cdef unsigned char * tjAlloc(int bytes)
+
+    cdef unsigned long tjBufSize(int width, int height, int jpegSubsamp)
 
     cdef int tjDestroy(tjhandle handle)
 
@@ -179,6 +186,42 @@ cdef str __tj_error(tjhandle decoder_):
         return 'unknown JPEG error'
     else:
         return error.decode('UTF-8', 'replace')
+
+
+cdef class _TJEncoderState:
+    """Per-thread TurboJPEG encoder: handle + pre-allocated output buffer.
+
+    Stored in threading.local(); __dealloc__ frees C resources when the
+    owning thread exits (or the object is garbage-collected).
+    """
+    cdef tjhandle handle
+    cdef unsigned char* buf
+    cdef unsigned long bufsize
+
+    def __cinit__(self):
+        self.handle = tjInitCompress()
+        if self.handle == NULL:
+            raise RuntimeError('could not create JPEG encoder')
+        self.buf = NULL
+        self.bufsize = 0
+
+    def __dealloc__(self):
+        if self.buf != NULL:
+            tjFree(self.buf)
+        if self.handle != NULL:
+            tjDestroy(self.handle)
+
+    cdef void ensure_buf(self, unsigned long needed) except *:
+        if self.buf != NULL and self.bufsize >= needed:
+            return
+        if self.buf != NULL:
+            tjFree(self.buf)
+            self.buf = NULL
+        self.buf = tjAlloc(needed)
+        if self.buf == NULL:
+            self.bufsize = 0
+            raise MemoryError('could not allocate JPEG output buffer')
+        self.bufsize = needed
 
 
 @cython.cdivision(True)
@@ -496,13 +539,26 @@ def encode_jpeg(
     cdef unsigned char * jpegbuf = NULL
     cdef unsigned char ** jpegbufbuf = &jpegbuf
     cdef unsigned long jpegsize = 0
+    cdef unsigned long bufsize
     cdef int flags
     cdef tjhandle encoder
+
+    # Thread-local cached encoder state (handle + output buffer).
+    # _TJEncoderState.__dealloc__ calls tjDestroy + tjFree on thread exit.
+    cdef _TJEncoderState _st
+    try:
+        _st = _tls.enc_state
+    except AttributeError:
+        _st = _TJEncoderState()
+        _tls.enc_state = _st
+    encoder = _st.handle
+    bufsize = tjBufSize(width, height, colorsubsampling_)
+    _st.ensure_buf(bufsize)
+    jpegbuf = _st.buf
+
+    jpegsize = bufsize
     with nogil:
-        encoder = tjInitCompress()
-        if encoder == NULL:
-            raise RuntimeError('could not create JPEG encoder')
-        flags = 0
+        flags = TJFLAG_NOREALLOC
         if fastdct:
             flags |= TJFLAG_FASTDCT
         retcode = tjCompress2(
@@ -521,12 +577,8 @@ def encode_jpeg(
         if retcode != 0:
             with gil:
                 msg = __tj_error(encoder)
-                tjDestroy(encoder)
                 raise ValueError(msg)
-    jpeg = PyBytes_FromStringAndSize(<char *> jpegbuf, jpegsize)
-    tjFree(jpegbuf)
-    tjDestroy(encoder)
-    return jpeg
+    return PyBytes_FromStringAndSize(<char *> jpegbuf, jpegsize)
 
 
 def encode_jpeg_yuv_planes(
@@ -650,11 +702,23 @@ def encode_jpeg_yuv_planes(
     else:
         strides[2] = V.strides[0]
 
+    # Thread-local cached encoder state (handle + output buffer).
+    # _TJEncoderState.__dealloc__ calls tjDestroy + tjFree on thread exit.
+    cdef _TJEncoderState _st
+    cdef unsigned long bufsize
+    try:
+        _st = _tls.enc_state
+    except AttributeError:
+        _st = _TJEncoderState()
+        _tls.enc_state = _st
+    encoder = _st.handle
+    bufsize = tjBufSize(width, height, colorsubsampling_)
+    _st.ensure_buf(bufsize)
+    jpegbuf = _st.buf
+
+    jpegsize = bufsize
     with nogil:
-        encoder = tjInitCompress()
-        if encoder == NULL:
-            raise RuntimeError('could not create JPEG encoder')
-        flags = 0
+        flags = TJFLAG_NOREALLOC
         if fastdct:
             flags |= TJFLAG_FASTDCT
         retcode = tjCompressFromYUVPlanes(
@@ -672,9 +736,5 @@ def encode_jpeg_yuv_planes(
         if retcode != 0:
             with gil:
                 msg = __tj_error(encoder)
-                tjDestroy(encoder)
                 raise ValueError(msg)
-    jpeg = PyBytes_FromStringAndSize(<char *> jpegbuf, jpegsize)
-    tjFree(jpegbuf)
-    tjDestroy(encoder)
-    return jpeg
+    return PyBytes_FromStringAndSize(<char *> jpegbuf, jpegsize)

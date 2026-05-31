@@ -235,6 +235,7 @@ def make_jpeg_module():
     macros = [
         ('NPY_NO_DEPRECATED_API', NPY_API_VERSION),
         ('NPY_TARGET_VERSION', NPY_API_VERSION),
+        ('CYTHON_FREETHREADING_COMPATIBLE', '1'),
     ]
     if OS == 'linux':
         extra_link_args.extend([
